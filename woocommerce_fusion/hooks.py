@@ -40,6 +40,7 @@ doc_events = {
 	},
 	"Item": {
 		"before_insert": "woocommerce_fusion.tasks.sync_items.clear_woo_link_on_new_item",
+		"on_trash": "woocommerce_fusion.tasks.sync_items.trash_woo_product_on_item_delete",
 	},
 	"Stock Ledger Entry": {
 		"after_insert": "woocommerce_fusion.tasks.auto_push.on_stock_ledger_entry",

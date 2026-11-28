@@ -59,6 +59,64 @@ def clear_woo_link_on_new_item(doc, method=None):
         row.woocommerce_last_sync_hash = None
 
 
+def trash_woo_product_on_item_delete(doc, method=None):
+    """
+    Item on_trash hook. Deleting an Item in ERPNext never touched WooCommerce, so its
+    product stayed live and kept the SKU; a re-imported Item then got a second product
+    without a SKU (16 Nov 2026: 376 kits). Move the linked product (and its WPML
+    translations) to the Woo trash: frees the SKU, reversible from Woo > Products > Trash.
+    Runs only after the delete commits, so a rolled-back delete trashes nothing.
+    """
+    targets = [
+        (row.woocommerce_server, row.woocommerce_id)
+        for row in (doc.get("woocommerce_servers") or [])
+        if row.woocommerce_server and row.woocommerce_id
+    ]
+    if targets:
+        frappe.enqueue(
+            "woocommerce_fusion.tasks.sync_items.trash_woo_products",
+            targets=targets,
+            item_code=doc.name,
+            enqueue_after_commit=True,
+        )
+
+
+def trash_woo_products(targets, item_code=None):
+    for server_name, product_id in targets:
+        try:
+            server = frappe.db.get_value(
+                "WooCommerce Server",
+                server_name,
+                ["woocommerce_server_url", "api_consumer_key", "api_consumer_secret", "enable_sync"],
+                as_dict=True,
+            )
+            if not server or not server.enable_sync:
+                continue
+            wcapi = API(
+                url=(server.woocommerce_server_url or "").rstrip("/"),
+                consumer_key=server.api_consumer_key,
+                consumer_secret=server.api_consumer_secret,
+                version="wc/v3",
+                timeout=40,
+            )
+            ids = [int(product_id)]
+            # WPML: the English twin carries the same SKU, trash it too
+            res = wcapi.get(f"products/{product_id}", params={"_fields": "id,translations"})
+            if res.status_code == 200:
+                for tid in ((res.json() or {}).get("translations") or {}).values():
+                    if tid and int(tid) not in ids:
+                        ids.append(int(tid))
+            for pid in ids:
+                r = wcapi.delete(f"products/{pid}")  # no force=true -> Woo trash
+                if r.status_code not in (200, 404, 410):
+                    frappe.log_error(
+                        "Woo trash on Item delete failed",
+                        f"Item {item_code}: product {pid} HTTP {r.status_code} {r.text[:300]}",
+                    )
+        except Exception:
+            frappe.log_error("Woo trash on Item delete failed", frappe.get_traceback())
+
+
 @frappe.whitelist()
 def run_item_sync(
     item_code: Optional[str] = None,
@@ -788,6 +846,10 @@ class SynchroniseItem(SynchroniseWooCommerce):
         slug_to_push = (wc_product.slug or self.clean_slug(name_to_push))[:140]
         self._tracked_push(product_id, "name_slug", name=name_to_push, slug=slug_to_push)
         self._tracked_push(product_id, "sku", sku=item.item.item_code)
+        # Kits must be WPC bundles. A kit first created as "simple" (Item synced before
+        # its Product Bundle existed) was never converted, so it showed no parts.
+        if is_bundle:
+            self._tracked_push(product_id, "type", type="woosb")
 
         # frappe.log_error("item code",item.item.item_code)
 
